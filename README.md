@@ -34,7 +34,7 @@ The goal is **one consistent control surface**: the AVKANS AV-JOY-PRO joystick c
 ### Must have
 
 1. Select any of the three cameras on the AV-JOY-PRO (CAM 1–3) and pan/tilt it with the joystick.
-2. Zoom with the joystick twist and/or the zoom rocker, at variable speed.
+2. Zoom with the joystick twist and/or the zoom rocker, at variable speed where the camera allows it (zoom over the camera's network probably offers one speed; see the [decisions log](#decisions-log)).
 3. Pan/tilt at a fixed slow speed that matches the MP-101 remote's slowest setting, trimmable per head.
 4. All motion stops if the network link drops or commands stop arriving.
 5. One Ethernet cable per camera carries both control and power (PoE).
@@ -62,7 +62,7 @@ flowchart LR
     SW -- "PoE" --> N2[ESP32 node · Cam 2]
     SW -- "PoE" --> N3[ESP32 node · Cam 3]
     N1 -- "7-pin DIN: up/down/left/right + speed" --> H1[Bescor MP-101]
-    N1 -- "2.5 mm LANC: zoom" --> C1[Canon XF400]
+    N1 -- "zoom: HTTP to the camera (preferred)<br/>or 2.5 mm LANC (fallback)" --> C1[Canon XF400]
     N1 -- "Grove: UART + 5 V" --> T1[M5StickS3<br/>tally + status]
     C1 -- HDMI --> X1[HDMI→SDI] --> ATEM
 ```
@@ -71,7 +71,7 @@ Each camera node:
 
 - **listens** for VISCA-over-IP commands from the AV-JOY-PRO, as if it were a PTZ camera;
 - **pans/tilts** the MP-101 through the head's 7-pin DIN control connector, the same way the wired remote does: four direction "buttons" plus a speed line held at the slow setting;
-- **zooms** the XF400 by sending LANC commands on its 2.5 mm REMOTE jack;
+- **zooms** the XF400, preferably over the camera's own network (Browser Remote HTTP), with LANC on its 2.5 mm REMOTE jack as the fallback;
 - **drives an M5StickS3** over a short wired link as its status display, and (Phase 4) as its tally light;
 - **(Phase 4)** connects to the ATEM over the network and watches M/E 1.
 
@@ -108,7 +108,7 @@ Planned interface:
 - **Speed line:** a trimmer pot across the head's own supply, set to the measured "slowest" voltage, just as the remote's slider does. It needs no output from the node, which is what lets an off-the-shelf relay box do the job. A digital pot (MCP41HV31) is only needed if speed should be trimmable from the config page.
 - **No position feedback:** "move" is simply a direction contact closed for as long as the joystick is deflected past a deadband.
 
-### Node → XF400 zoom: LANC
+### Node → XF400 zoom: LANC (fallback)
 
 **Physical layer:**
 
@@ -138,7 +138,25 @@ Planned interface:
 - With a variable-speed remote the camera follows the remote's zoom speed; **Camera Setup → Zoom Speed Level** sets the overall range.
 - Connect the node before powering the camera (Canon's advice for remotes).
 
-**Possible shortcut:** the XF400 has built-in Wi-Fi and a gigabit RJ45 with "Browser Remote" web control. If that works over the wired port with continuous variable-speed zoom, the LANC hardware could be dropped. The one open-source client found only does fine zoom steps and zoom presets, so this is a Phase 0 test, not the plan. Details in [research §5](docs/research.md#5-canon-xf400-zoom-via-lanc).
+### Preferred: zoom over the camera's own network (Browser Remote)
+
+If the bench test passes, the node zooms the XF400 over HTTP instead of LANC (decision 8), which removes the LANC hardware. LANC stays the fallback. Details in [research §5.7](docs/research.md#57-alternative-zoom-over-the-cameras-own-network-browser-remote).
+
+**What's confirmed (XF400 manual, firmware 1.0.5.0):**
+
+- Browser Remote works over the **wired RJ45** and over **Camera Access Point** Wi-Fi, where the camera is its own access point for one device and can run on 2.4 GHz. It does **not** work when the camera joins an existing Wi-Fi network.
+- No login is configured on the camera. One client at a time, so the node becomes that client.
+- The status feed reports **zoom position**, which the node's display could show.
+
+**What's not confirmed:**
+
+- The page offers one pair of manual zoom buttons (no speed choice) plus 6 fixed zoom positions, so expect **one zoom speed**, possibly set in the camera menu. Variable speed from the joystick may be lost.
+- Whether a zoom request runs until stopped or moves one step, what the stop request is, and whether the zoom stops if the link drops.
+
+**Getting the network to the camera:**
+
+- **Wired:** one PoE drop per position, so add a small PoE-powered switch with PoE pass-through at each camera (or a second drop).
+- **Camera Access Point:** the node joins its own camera's 2.4 GHz AP while staying on Ethernet for the joystick. No extra cable, but in the crowded 2.4 GHz band. Change the default AP password (`12345678`).
 
 ### ATEM → node: tally (Phase 4)
 
@@ -223,7 +241,7 @@ On the AV-JOY-PRO, for each camera:
 
 - [ ] MP-101: characterize the control connector with the original remote, before retiring it. Record pinout, idle/pressed voltages, speed-wire voltage at the slowest setting, and pot value.
 - [ ] XF400 LANC: set REMOTE Terminal = Standard, then logic-analyzer capture of the existing zoom remote. Record line and ring voltages, frame timing, and bytes per zoom speed.
-- [ ] XF400 network zoom: does Browser Remote work over the RJ45, with continuous variable-speed zoom? If so, LANC may not be needed.
+- [ ] XF400 Browser Remote bench test, over Ethernet and over Camera Access Point (2.4 GHz): capture the page's zoom requests in browser DevTools, find the stop request, test press-and-hold, pull the link mid-zoom, and check whether the menu zoom-speed settings change the speed. This decides Browser Remote vs LANC ([research §5.7](docs/research.md#57-alternative-zoom-over-the-cameras-own-network-browser-remote)).
 - [ ] Buy one StamPLC + PoE module: confirm it runs on PoE alone, check the relay terminal layout, and test the relays against the MP-101's measured direction-line current.
 - [ ] AV-JOY-PRO: point a camera entry at a laptop and capture UDP 52381 traffic in both VISCA-IP and VISCA-SONY modes. Cover joystick, twist zoom, rocker zoom, speed knobs, Call, and CAM PWR. Note whether moves repeat while the joystick is held.
 - [ ] ATEM: count the network clients already connected.
@@ -259,8 +277,8 @@ On the AV-JOY-PRO, for each camera:
 5. Tally during a mix: red at transition start or at completion.
 6. Network addressing for the three nodes (static IPs or DHCP reservations).
 7. M5StickS3: whether it can be powered through its Grove port (EXT_5V input mode), and library support for this new model (schematic dated 2025-11). Optional if the node has its own LCD.
-8. Node packaging: StamPLC + PoE module (leading), Waveshare, or semi-DIY.
-9. XF400 network zoom over the RJ45 as an alternative to LANC.
+8. Node packaging: StamPLC + PoE module (leading), Waveshare, or semi-DIY. Asked bazcontrollers what they currently offer; awaiting a reply.
+9. Browser Remote zoom: continuous vs stepped, the stop request, behavior on link loss, whether one zoom speed is acceptable on air, and wired (PoE pass-through switch) vs Camera Access Point.
 10. LANC front end: confirm a BSS138 level-shifter breakout works on the bench.
 
 ## Decisions log
@@ -276,6 +294,7 @@ On the AV-JOY-PRO, for each camera:
 | 2026-11-26 | Tally from M/E 1 program/preview background only | Only M/E 1 matters; keyers and DSKs excluded for now |
 | 2026-11-26 | Follow PVW deferred | Not needed yet; would require a desk box on the controller's tally port |
 | 2026-11-26 | M5StickS3 per camera as status + tally display, wired to its node (Grove UART + 5 V) | Node stays the only ATEM client; no Wi-Fi; status visible to the crew at each camera |
+| 2026-11-26 | Prefer zoom over the camera's network (Browser Remote) if the bench test passes; LANC as fallback | No LANC hardware; zoom position feedback. Likely costs variable zoom speed. |
 
 ## Future ideas
 

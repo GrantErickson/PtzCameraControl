@@ -25,13 +25,14 @@
 | 5 | The heads are always run at the slowest speed | Pan/tilt runs at a fixed, trimmable slow speed. Joystick speed bytes are ignored at first (§4.3). |
 | 6 | Zoom only; focus stays in camera AF | No LANC focus commands (§5). |
 | 7 | Status/tally display = an M5StickS3 per camera, wired to its node (Grove UART + 5 V) | The node stays the only ATEM client (3 connections total), and the sticks need no Wi-Fi (§6.4, §7.4). |
+| 8 | **Preferred:** zoom over the camera's own network (Browser Remote), if the bench test passes | No LANC hardware. Probably one zoom speed, so variable-speed zoom may be lost. LANC stays the fallback (§5.7). |
 
 ## 2. Recommendation
 
 Build one small **ESP32 "camera node" per camera**. Each node appears to the AV-JOY-PRO as an ordinary VISCA-over-IP PTZ camera.
 
 - **Pan/tilt:** the node turns pan/tilt commands into the button and speed signals the MP-101 expects from its wired remote.
-- **Zoom:** the node turns zoom commands into LANC commands on the XF400's 2.5 mm REMOTE jack.
+- **Zoom:** the node turns zoom commands into the camera's own Browser Remote HTTP requests over Ethernet or the camera's Wi-Fi AP (preferred, decision 8, §5.7), or into LANC commands on the XF400's 2.5 mm REMOTE jack (fallback).
 - **Status and tally:** the node drives an M5StickS3 display wired to it (decision 7). Later, it follows M/E 1 tally from the ATEM over the same Ethernet cable and shows red/green on that display.
 
 A fourth ESP32, the **desk box**, could later feed the ATEM's program/preview state into the AV-JOY-PRO's tally port. That would enable the controller's *Follow PVW* mode: putting a camera in preview on the ATEM automatically selects it on the joystick (§3.3). **Deferred (decision 2).**
@@ -46,7 +47,7 @@ flowchart LR
     SW --> N2[ESP32 node · Cam 2]
     SW --> N3[ESP32 node · Cam 3]
     N1 -- "7-pin DIN: up/down/left/right + speed" --> H1[Bescor MP-101]
-    N1 -- "2.5 mm LANC: zoom" --> C1[Canon XF400]
+    N1 -- "zoom: HTTP (preferred)<br/>or 2.5 mm LANC (fallback)" --> C1[Canon XF400]
     N1 -- "Grove: UART + 5 V" --> T1[M5StickS3 tally/status]
     C1 -- HDMI --> X1[HDMI→SDI] --> ATEM
     SW -.-> D[Desk box · deferred]
@@ -284,15 +285,74 @@ LANC needs **no relays**. It is a timed serial signal on one wire, so it needs a
 
 No box takes generic VISCA or IP commands and outputs LANC. **Conclusion:** a small front end (§5.4) on the node is the practical route.
 
-### 5.7 Alternative: the camera's own network control
+### 5.7 Alternative: zoom over the camera's own network (Browser Remote)
 
-The XF400/XF405 has **built-in Wi-Fi and a gigabit RJ45 port** (Canon spec sheet), with **Browser Remote** web control.
+The XF400/XF405 has **built-in Wi-Fi and a gigabit RJ45 port** (Canon spec sheet), with **Browser Remote** web control over HTTP. This is the preferred direction if the bench test passes (decision 8), because it removes the LANC hardware. Source: the XF400/XF405 instruction manual for firmware 1.0.5.0 ("IM"), the latest firmware.
 
-- The Bitfocus Companion module [canon-xf](https://github.com/bitfocus/companion-module-canon-xf) drives the XF405 and XF705 over HTTP (port 80, login required). Its zoom actions are only `drivelens?zoom=tele1|wide1` (fine step) and `drivelens?stepzoom=preset1…6`. **No continuous variable-speed zoom** appears in the module.
-- While an API client is connected, Browser Remote in a browser is unavailable (one session at a time).
-- Canon's spec lists Browser Remote under **Wi-Fi** functions and the RJ45 for FTP, so whether Browser Remote works over the **wired** port is unverified.
+**How the camera connects** (IM p.125, 128–136, 154, 159):
 
-**Verdict:** worth a 15-minute Phase 0 test, because it would remove the LANC hardware. Open Browser Remote, watch its zoom requests in the browser's developer tools, and check for continuous/variable zoom and wired-port support. Until then, LANC stays the plan.
+| Connection | Browser Remote? | Notes |
+|---|---|---|
+| **Wired (RJ45)** | **Yes** | "Wi-Fi or wired using the (Ethernet) terminal" (IM p.135). DHCP or manual IP. |
+| **Camera Access Point** (camera is the Wi-Fi AP) | **Yes** | "Direct connection to one Wi-Fi-enabled device". Band selectable, **2.4 GHz** (channels 1–13) or 5 GHz, so the ESP32-S3 (2.4 GHz only) can join. Defaults: SSID `XF400-xxxx_Canon0C`, password **`12345678`** (change it), WPA2-PSK/AES. |
+| Infrastructure (camera joins an existing Wi-Fi network) | **No** | The manual's troubleshooting: "You may have selected an Infrastructure connection by mistake" (IM p.159). |
+
+- **Setup:** Network Settings → Connection Settings → a profile (up to 4) → Ethernet or Camera AP; Browser Remote Settings sets only the port (default 80) and a camcorder ID; then Activate → Browser Remote. It is mutually exclusive with IP streaming.
+- **No login is configured** on the XF400 (the menu has credentials only for FTP). Companion's note that the XF405 needs a username/password is probably carried over from the XF705.
+- **One client at a time.** Companion reports "Browser Remote is unavailable" while it's connected and handles an `errsession` reply; a C100 II write-up mentions a 30-second cooldown between sessions (unverified for the XF400). With the node as the client, nobody else can use Browser Remote on that camera.
+
+**Zoom controls (IM p.141–142): probably one speed.**
+
+- The page has **6 fixed zoom-position buttons** with a position marker, and **one pair of manual zoom buttons with a single chevron**. Focus, by contrast, has 3 speed levels.
+- No slider, no speed choice. The manual notes "when using a slow zoom speed, it may take some time until the lens starts moving", so a menu setting may govern the speed.
+- Not documented: whether a manual zoom request runs continuously until stopped or moves one step, and what the stop request is.
+
+**HTTP API, as used by open-source clients:**
+
+| Request | Effect | Confidence |
+|---|---|---|
+| `GET /api/acnt/login` | Returns `{"res":"ok"}` and session cookies (`acid`, …) | High for the endpoint |
+| `GET /api/cam/getcurprop?seq=N` | Long-poll status; only changes after `seq=0`. Includes `Ozoom.pos` and `Ozoom.speed`. Keeps the session alive. | Medium |
+| `GET /api/cam/drivelens?zoom=tele1` / `wide1` | Manual zoom; step vs continuous unknown | Medium that it's accepted; behavior unknown |
+| `GET /api/cam/drivelens?stepzoom=1…6` | Go to a fixed zoom position | High on XF705, likely on XF400 |
+| `zoom=tele2/tele3`, `zoom=stop`, start/stop suffixes | Not found in any code | Unverified |
+
+Sources: [companion-module-canon-xf](https://github.com/bitfocus/companion-module-canon-xf) (`src/api.js`, `src/actions.js`, [issue #12](https://github.com/bitfocus/companion-module-canon-xf/issues/12)); [Julian Schroden, Canon Browser Remote API part II](https://julianschroden.com/post/2023-01-22-initializing-the-connection-and-polling-for-updates-canon-browser-remote-api-part-ii/); [bakedpanda/canon-browser-remote-dashboard](https://github.com/bakedpanda/canon-browser-remote-dashboard) (recent, partly speculative).
+
+**Node design if it works:**
+
+1. `GET /`, read the product ID from the page path; `GET /api/acnt/login`; keep the cookies.
+2. Hold one `getcurprop` long-poll open at all times on its own connection (keeps the session alive, gives zoom position).
+3. Send `drivelens` commands on a second connection; VISCA stop → the page's stop request.
+4. Re-login on `errsession`; on link loss, assume the camera may keep zooming until we know otherwise.
+
+**Trade-off against LANC:**
+
+| | Browser Remote | LANC |
+|---|---|---|
+| Hardware | None (wired: a second network port at the camera; Wi-Fi: none) | Small front end + 2.5 mm cable |
+| Zoom speeds | Probably **one** (maybe set by the camera menu) | Up to 8, if the XF400 honors them |
+| Zoom position feedback | **Yes** (`Ozoom.pos`; could show on the node's display) | No |
+| Timing-critical firmware | No; plain HTTP | Yes |
+| Stop on link loss | Unknown, test | Stops when the node stops sending (command lapses after a few frames) |
+
+**Getting the network to the camera:**
+
+- **Wired:** each position has one PoE drop, so it needs a small **PoE-powered switch with PoE pass-through** (PoE in, one PoE port to the node, one plain port to the camera), or a second drop. The upstream port must supply enough power for pass-through (likely 802.3at). Product choice open.
+- **Camera Access Point:** the node joins its own camera's 2.4 GHz AP as a second interface while staying on Ethernet for VISCA. No extra cable; a private 1 m link, but in the crowded 2.4 GHz band. Test with the room full.
+
+**Bench test (about 15 minutes per mode):**
+
+1. Activate Browser Remote over Ethernet; open it in Chrome with DevTools → Network, "Preserve log" on.
+2. Capture the login: credentials sent? Cookies returned?
+3. Tap, then hold each manual zoom button. Note the requests on press, during the hold and on release, and the stop request. Save a HAR file.
+4. Save the page's JavaScript and search it for `drivelens` and `zoom` to find every accepted value (speeds, stop).
+5. Close the tab, wait 30 s, then with curl: send `zoom=tele1` once (does it stop by itself?); try `tele2`, `tele3`, `stop`; watch `Ozoom.speed`/`Ozoom.pos` in `getcurprop`.
+6. Start a zoom, then pull the cable or stop polling: **does the zoom stop?**
+7. Change [Zoom Speed Level] and [Wireless Ctrlr Zoom Speed] in the menu; does the Browser Remote zoom speed change? Measure command latency.
+8. Repeat 3 and 6 over Camera Access Point on 2.4 GHz.
+
+**Decision rule:** use Browser Remote if zoom runs continuously until stopped, stops reliably (including on link loss), and its speed (possibly set in the menu) is slow enough to use on air. Otherwise use LANC. The StamPLC's spare Grove port keeps LANC available either way.
 
 ### 5.8 Practical notes
 
@@ -443,7 +503,7 @@ Things to verify on one unit before buying three:
 
 - **MP-101:** breakout and characterization with the original remote, before retiring it (§4.3). Record the speed-wire voltage at the slowest slider position.
 - **LANC:** logic-analyzer capture of an existing zoom remote driving an XF400 (REMOTE Terminal = Standard). Record idle line voltage, ring voltage, frame timing, and the bytes sent at each zoom speed; these are the known-good codes.
-- **XF400 network zoom (§5.7):** check whether Browser Remote works over the RJ45 and whether it offers continuous variable-speed zoom.
+- **XF400 network zoom (§5.7):** run the Browser Remote bench test over Ethernet and over Camera Access Point (2.4 GHz). This decides Browser Remote vs LANC (decision 8).
 - **Packaging (§7.5):** buy one StamPLC + PoE module; confirm it boots on PoE alone, check the relay terminal layout, and test the relays against the measured MP-101 direction-line current.
 - **AV-JOY-PRO:**
   - Point a camera entry at a laptop and log UDP 52381 with Wireshark, or with a small listener that ACKs so the controller doesn't time out.
@@ -479,14 +539,14 @@ The earlier open questions are answered in §1.1. What remains is settled by mea
 5. **Tally during a mix:** red at transition start or at completion.
 6. **Network addressing:** static IPs (or DHCP reservations) for the three nodes on the controller's subnet.
 7. **M5StickS3:** whether it can be powered through its Grove port, and library support for this new model (§7.4). Optional if the StamPLC's own LCD is enough (§7.5).
-8. **Node packaging:** StamPLC + PoE module (leading), Waveshare, or semi-DIY (§7.5). Depends on the MP-101 direction-line current vs. mechanical relays.
-9. **XF400 network zoom:** if Browser Remote works over the wired port with variable-speed zoom, the LANC hardware could be dropped (§5.7).
+8. **Node packaging:** StamPLC + PoE module (leading), Waveshare, or semi-DIY (§7.5). Depends on the MP-101 direction-line current vs. mechanical relays. Also asked bazcontrollers (2026-11-26) what they currently offer; awaiting a reply.
+9. **XF400 network zoom (decision 8):** Browser Remote works over the wired port and the camera's own AP. Still unknown: continuous vs stepped zoom, the stop request, behavior on link loss, and whether the single speed is slow enough. If wired, choose a PoE pass-through switch for each camera (§5.7).
 10. **LANC front end:** confirm a BSS138 level-shifter breakout works as the LANC interface on the bench (§5.4).
 
 ## Sources
 
 - **AVKANS:** *AV-JOY-PRO User Manual* rev. 241022 (PDF supplied by the project owner); [Newegg listing](https://www.newegg.com/p/0Z2-05XY-00024); [AVKANS Pro product page](https://avkans.com/products/avkans-proptzcamerajoystickcontroller); [OBS forum, AVKANS UDP 1259 report](https://obsproject.com/forum/threads/ptz-control.168808/) (superseded by the manual's 52381 default)
-- **Canon XF400:** [Canon Europe spec sheet](https://canon-europe.com/video-cameras/xf-405-and-xf-400/specifications); [XF400/XF405 instruction manual (firmware 1.0.5.0)](https://gdlp01.c-wss.com/gds/1/0300028421/06/xf400-405-im6-p-en.pdf); [XF400 manual p.62 (ManualOwl)](https://www.manualowl.com/m/Canon/XF400/Manual/617769?page=62); [Manfrotto camcorder compatibility chart](https://www.manfrotto.com/media/downloadable/manual/Compatibility-Chart_Manfrotto-Camcorder.pdf); [Datavideo PTR-10 MKII compatibility chart](https://shop.ccisolutions.com/StoreFront/jsp/pdf/DAV-PTR10MKII_compatibilityChart.pdf); [Bitfocus companion-module-canon-xf](https://github.com/bitfocus/companion-module-canon-xf); [B&H Revo VRS-LANC listing](https://www.bhphotovideo.com/c/product/981223-REG/revo_vrs_lanc_video_remote_for_sony.html/reviews); [Canon community, XF605 2.5 mm LANC](https://community.usa.canon.com/t5/Professional-Video/LANC-port-on-XF605-camcorder/td-p/430578)
+- **Canon XF400:** [Canon Europe spec sheet](https://canon-europe.com/video-cameras/xf-405-and-xf-400/specifications); [XF400/XF405 instruction manual (firmware 1.0.5.0)](https://gdlp01.c-wss.com/gds/1/0300028421/06/xf400-405-im6-p-en.pdf); [XF400 manual p.62 (ManualOwl)](https://www.manualowl.com/m/Canon/XF400/Manual/617769?page=62); [Manfrotto camcorder compatibility chart](https://www.manfrotto.com/media/downloadable/manual/Compatibility-Chart_Manfrotto-Camcorder.pdf); [Datavideo PTR-10 MKII compatibility chart](https://shop.ccisolutions.com/StoreFront/jsp/pdf/DAV-PTR10MKII_compatibilityChart.pdf); [Bitfocus companion-module-canon-xf](https://github.com/bitfocus/companion-module-canon-xf); [Julian Schroden, Canon Browser Remote API part II](https://julianschroden.com/post/2023-01-22-initializing-the-connection-and-polling-for-updates-canon-browser-remote-api-part-ii/); [bakedpanda/canon-browser-remote-dashboard](https://github.com/bakedpanda/canon-browser-remote-dashboard); [B&H Revo VRS-LANC listing](https://www.bhphotovideo.com/c/product/981223-REG/revo_vrs_lanc_video_remote_for_sony.html/reviews); [Canon community, XF605 2.5 mm LANC](https://community.usa.canon.com/t5/Professional-Video/LANC-port-on-XF605-camcorder/td-p/430578)
 - **LANC:** [boehmel.de LANC reference](https://boehmel.de/lanc.htm); [Julusian/arduino-lanc](https://github.com/Julusian/arduino-lanc); [nibble-arts/lanc](https://github.com/nibble-arts/lanc); [sensslen/LibLanc](https://github.com/sensslen/LibLanc); [jitenshap/cmf06-lanc-zoom-servo (RP2040 PIO)](https://github.com/jitenshap/cmf06-lanc-zoom-servo); [fred-dev/arduino_lanC (Sony LANC notes)](https://github.com/fred-dev/arduino_lanC); [controlyourcamera: XF300 REMOTE +5 V](https://controlyourcamera.blogspot.com/2011/02/arduino-controlled-video-recording-over.html); [DVinfo XF305 LANC problems](https://www.dvinfo.net/forum/canon-xf-series-4k-hd-camcorders/489729-problems-lanc-control-xf305.html); [Skaarhoj ETH-LANC Link V2 datasheet](https://pid.skaarhoj.com/ext/SKAARHOJ_datasheet-ETH-LANC-LINK-V2.pdf); [ESP-IDF flash concurrency](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/spi_flash/spi_flash_concurrency.html); [L-Rosen Serial to LANC](https://projecthub.arduino.cc/L-Rosen/serial-to-lanc-control-l-9b5d02); [EasyEDA LANC remote](https://easyeda.com/asokolsky/LANC_Remote-16b32bb3b177447e8e83a37397195c66); [DVinfo HC-X20 LANC findings](https://www.dvinfo.net/conf/showthread.php?p=1971948)
 - **Bescor MP-101:** [frozentime.se](https://frozentime.se/cam_trig/bescor_remote.html); [Brainy-Bits](https://www.brainy-bits.com/post/wireless-arduino-controlled-ptz-camera-system); [protechy tutorial](https://protechy.com/bescor-mp-101-and-arduino-tutorial/); [protechy V2](http://protechy.com/bescor-mp101-arduino-v2/); [protechy part 2](http://protechy.com/bescor-mp-101-hack-part-2/); [Arduino forum 2021](https://forum.arduino.cc/t/camcorder-ptz-controller-using-nano-project-stalled-out/939129); [electronics-lab forum thread](https://www.electronics-lab.com/forums/threads/bescor-mp-101-camera-pan-tilt-head-with-arduino-question.269023/) (search excerpt only); [mson0129/VISCA_converter](https://github.com/mson0129/VISCA_converter)
 - **ATEM / tally:** [ATEM Constellation tech specs](https://www.blackmagicdesign.com/products/atemconstellation/techspecs/W-ABP-09); [ATEM tech specs index](https://www.blackmagicdesign.com/products/atem/techspecs); [GPI and Tally Interface](https://www.blackmagicdesign.com/products/gpiandtallyinterface); [AronHetLam ATEM tally](https://github.com/AronHetLam/ATEM_tally_light_with_ESP8266); [Kardinia-Church ATEM tally](https://github.com/Kardinia-Church/Blackmagic-ATEM-Tally); [Tally Arbiter listener docs](https://josephdadams.github.io/TallyArbiter/docs/usage/sections/listener-clients); [Tally Arbiter ESP32 listener](https://github.com/JamieK0/Tally-Arbiter-ESP32-Listener)
